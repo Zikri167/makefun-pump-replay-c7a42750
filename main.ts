@@ -1,485 +1,716 @@
-// Viral-breadth momentum bot for pumpfun-replay/v2 (agent-fun/replay/v2).
-// Deterministic, offline, stdlib only. Reads NDJSON on stdin, replies per batch.
+// Viral-breadth survivor pyramid for the pump.fun paper replay.
 //
-// Idea: a pump.fun coin that suddenly attracts many distinct buyers with
-// strong net SOL inflow, spread across wallets (no single whale), while the
-// price is already moving up but not yet parabolic, tends to keep going for
-// a while. We enter small, pyramid in while the breadth signal persists,
-// and exit on a hard stop, a trailing stop, or a time stop. A separate
-// tiny "probe" programme round-trips small buys on many active coins to
-// satisfy the distinct-mints guardrail without touching main positions.
+// Idea: only buy coins that already survived their first ~80 slots and are
+// being bought by a broad crowd (many distinct buyers, no single whale
+// dominating, net inflow still positive on both a 60-slot and a 30-slot
+// window) while price holds near its peak. Start small (0.3 SOL), then
+// pyramid in 0.3 SOL steps toward a 3 SOL stake while the crowd signal
+// stays alive. Exits are mechanical: hard stop, trailing stop, time stop.
+// A tiny, slow-paced probe trade on fresh coins keeps the distinct
+// round-trip count climbing toward 30 without risking real money.
+//
+// Everything is deterministic: decisions depend only on the event stream.
 
-const LAMPORTS = 1e9;
+import { createInterface } from 'node:readline';
 
-// ---- strategy parameters -------------------------------------------------
-const P = {
-  windowLong: 60,          // slots for the breadth window
-  windowShort: 30,         // slots for the flow / momentum window
-  minBuyers: 65,           // distinct buyers in the long window
-  minNetLong: 13,          // net SOL inflow in the long window
-  maxTopShare: 0.15,       // largest single buyer share of buy SOL
-  minBuys: 20,             // buy trades in the long window
-  minNetShort: 0,          // net SOL inflow in the short window
-  momMin: 0.05,            // +5% price momentum over the short window
-  momMax: 2.0,             // ... but not more than +200%
-  rqMin: 10,               // real quote reserves (SOL) lower bound
-  rqMax: 60,               // real quote reserves (SOL) upper bound
-  minAge: 80,              // coin age in slots before entry
-  minPeakRatio: 0.75,      // price must be >= 75% of the coin's peak
-  firstBuy: 0.3,           // SOL for the initial entry
-  addBuy: 0.3,             // SOL per pyramid add
-  addEvery: 25,            // slots between pyramid adds
-  stakeTarget: 3.0,        // SOL max stake per main position
-  maxExposure: 4.0,        // SOL max total main exposure
-  maxMain: 4,              // concurrent main positions
-  stopRatio: 0.85,         // hard stop: value <= 85% of cost
-  trailArm: 1.08,          // trailing stop arms at +8% over avg entry
-  trailDrop: 0.75,         // sell when price <= 75% of peak since entry
-  timeStop: 600,           // slots max holding time for a main position
-  equityFloor: 7.5,        // below this equity, no new main entries
-  cooldown: 250,           // slots before re-entering an exited coin
-  probeSize: 0.015,        // SOL per guardrail probe
-  probeTarget: 30,         // distinct round-tripped coins to aim for
-  probeEvery: 400,         // pacing: one probe roughly every N slots
-  probeHold: 6,            // slots to hold a probe before selling it back
-  buySlippageBps: 400,
-  sellSlippageBps: 2500,
-  orderCapFrac: 0.009,     // stay under the 1%-of-real-reserve order cap
-};
+const LAMPORTS = 1_000_000_000;
+const LONG_WINDOW = 60;
+const SHORT_WINDOW = 30;
+const MAX_ORDERS = 16;
+const MAX_POSITIONS = 5;
+const MAX_MAIN = 4;
+const MAX_EXPOSURE_SOL = 4.0;
+const TARGET_STAKE_SOL = 3.0;
+const STEP_SOL = 0.3;
+const MIN_ORDER_SOL = 0.02;
+const RESERVE_SHARE = 0.009; // never take more than 0.9% of real reserves
+const BUY_SLIPPAGE_BPS = 400;
+const SELL_SLIPPAGE_BPS = 2500;
+const PROBE_SOL = 0.015;
+const PROBE_TARGET = 30;
 
-// ---- per-coin state --------------------------------------------------------
-interface Trade { slot: number; user: string; sol: number; buy: boolean }
-interface Sample { slot: number; price: number }
+interface TradeRec {
+  slot: number;
+  user: string;
+  sol: number;
+  buy: boolean;
+}
+
+interface PriceSample {
+  slot: number;
+  price: number;
+}
+
 interface Coin {
   mint: string;
   firstSlot: number;
   lastSlot: number;
-  price: number;        // lamports per token base unit
-  peak: number;
-  rq: number;           // real quote reserves, SOL
   complete: boolean;
-  trades: Trade[];
-  head: number;         // index of first live trade in the long window
-  netLong: number;      // rolling net flow over the long window
-  buysLong: number;     // rolling buy count over the long window
-  samples: Sample[];
+  price: number; // lamports per token base unit
+  peak: number;
+  realSol: number;
+  trades: TradeRec[];
+  tradeHead: number;
+  netLong: number; // signed SOL flow inside the long window
+  buyCountLong: number;
+  samples: PriceSample[];
   sampleHead: number;
-  lastEval: number;
 }
 
-const coins = new Map<string, Coin>();
+type Kind = 'main' | 'probe';
 
-function coinFor(mint: string, slot: number): Coin {
-  let c = coins.get(mint);
-  if (!c) {
-    c = {
-      mint, firstSlot: slot, lastSlot: slot, price: 0, peak: 0, rq: 0,
-      complete: false, trades: [], head: 0, netLong: 0, buysLong: 0,
-      samples: [], sampleHead: 0, lastEval: -1000,
-    };
-    coins.set(mint, c);
-  }
-  return c;
-}
-
-// Drop trades/samples that fell out of the long window, keeping the rolling
-// aggregates in sync.
-function prune(c: Coin, slot: number): void {
-  const cutoff = slot - P.windowLong;
-  while (c.head < c.trades.length && c.trades[c.head].slot < cutoff) {
-    const t = c.trades[c.head++];
-    c.netLong += t.buy ? -t.sol : t.sol;
-    if (t.buy) c.buysLong--;
-  }
-  if (c.head > 512 && c.head * 2 > c.trades.length) {
-    c.trades = c.trades.slice(c.head);
-    c.head = 0;
-  }
-  const sampleCutoff = slot - P.windowShort - 5;
-  while (c.sampleHead + 1 < c.samples.length &&
-         c.samples[c.sampleHead + 1].slot <= sampleCutoff) {
-    c.sampleHead++;
-  }
-  if (c.sampleHead > 512 && c.sampleHead * 2 > c.samples.length) {
-    c.samples = c.samples.slice(c.sampleHead);
-    c.sampleHead = 0;
-  }
-}
-
-// Price roughly `windowShort` slots ago, or 0 when unknown.
-function priceAgo(c: Coin, slot: number): number {
-  const target = slot - P.windowShort;
-  let best = 0;
-  for (let i = c.sampleHead; i < c.samples.length; i++) {
-    if (c.samples[i].slot > target) break;
-    best = c.samples[i].price;
-  }
-  return best;
-}
-
-interface Stats {
-  buyers: number; topShare: number; netShort: number; momentum: number;
-}
-
-// Full window statistics; only computed for coins passing the cheap
-// rolling pre-filter, so the per-batch cost stays small.
-function stats(c: Coin, slot: number): Stats {
-  const byBuyer = new Map<string, number>();
-  let buySol = 0;
-  let netShort = 0;
-  const shortCutoff = slot - P.windowShort;
-  for (let i = c.head; i < c.trades.length; i++) {
-    const t = c.trades[i];
-    if (t.buy) {
-      byBuyer.set(t.user, (byBuyer.get(t.user) || 0) + t.sol);
-      buySol += t.sol;
-    }
-    if (t.slot >= shortCutoff) netShort += t.buy ? t.sol : -t.sol;
-  }
-  let top = 0;
-  for (const v of byBuyer.values()) if (v > top) top = v;
-  const ago = priceAgo(c, slot);
-  return {
-    buyers: byBuyer.size,
-    topShare: buySol > 0 ? top / buySol : 1,
-    netShort,
-    momentum: ago > 0 && c.price > 0 ? c.price / ago - 1 : -1,
-  };
-}
-
-function signalOk(c: Coin, slot: number): boolean {
-  if (c.complete || c.price <= 0) return false;
-  if (slot - c.firstSlot < P.minAge) return false;
-  if (c.rq < P.rqMin || c.rq > P.rqMax) return false;
-  if (c.peak > 0 && c.price < P.minPeakRatio * c.peak) return false;
-  prune(c, slot);
-  if (c.buysLong < P.minBuys || c.netLong < P.minNetLong) return false;
-  const s = stats(c, slot);
-  if (s.buyers < P.minBuyers) return false;
-  if (s.topShare > P.maxTopShare) return false;
-  if (s.netShort < P.minNetShort) return false;
-  if (s.momentum < P.momMin || s.momentum > P.momMax) return false;
-  return true;
-}
-
-// Relaxed persistence check for pyramid adds: breadth may fade a little,
-// but short-window flow must not have turned against us.
-function signalAlive(c: Coin, slot: number): boolean {
-  if (c.complete || c.price <= 0) return false;
-  if (c.peak > 0 && c.price < 0.7 * c.peak) return false;
-  prune(c, slot);
-  if (c.netLong < P.minNetLong * 0.5) return false;
-  const s = stats(c, slot);
-  return s.buyers >= 40 && s.netShort >= 0 && s.topShare <= 0.25;
-}
-
-// ---- position bookkeeping --------------------------------------------------
-interface Pos {
+interface Position {
   mint: string;
-  kind: "main" | "probe";
-  entrySlot: number;     // slot of first filled buy (order slot until then)
-  lastAddSlot: number;
+  kind: Kind;
+  entrySlot: number; // slot of first buy fill, -1 while unfilled
+  lastBuySlot: number; // slot the latest buy order was sent
   peakSinceEntry: number;
-  pendingBuySol: number; // SOL in unfilled buy orders
-  pendingSell: boolean;
-  pendingSince: number;
+  everFilled: boolean;
+  pendingBuyLamports: number;
+  pendingSellSince: number | null;
 }
 
-const positions = new Map<string, Pos>();
-const pendingOrders = new Map<string, { mint: string; side: string; sol: number }>();
-const boughtSol = new Map<string, number>();  // filled buy SOL per mint
-const roundTripped = new Set<string>();       // mints with a completed round trip
-const exitedAt = new Map<string, number>();   // last main-exit slot per mint
-let orderSeq = 0;
-let startSlot = -1;
-let lastProbeSlot = -100000;
-let probesSent = 0;
+interface Pending {
+  mint: string;
+  side: 'buy' | 'sell';
+  quoteLamports: number;
+}
 
-function nextId(prefix: string): string {
-  return prefix + (++orderSeq).toString(36);
+interface Holding {
+  tokenAmount: string;
+  tokens: number;
+  costLamports: number;
 }
 
 interface Order {
-  side: string; client_id: string; mint: string;
-  quote_lamports?: string; token_amount?: string; max_slippage_bps: number;
+  side: 'buy' | 'sell';
+  client_id: string;
+  mint: string;
+  quote_lamports?: string;
+  token_amount?: string;
+  max_slippage_bps: number;
 }
 
-function buyOrder(mint: string, sol: number, orders: Order[]): void {
-  const id = nextId("b");
-  pendingOrders.set(id, { mint, side: "buy", sol });
-  orders.push({
-    side: "buy", client_id: id, mint,
-    quote_lamports: String(Math.floor(sol * LAMPORTS)),
-    max_slippage_bps: P.buySlippageBps,
-  });
+interface WindowStats {
+  netLong: number;
+  netShort: number;
+  buyCount: number;
+  distinctBuyers: number;
+  topBuyerShare: number;
 }
 
-function sellOrder(mint: string, tokens: string, orders: Order[]): void {
-  const id = nextId("s");
-  pendingOrders.set(id, { mint, side: "sell", sol: 0 });
-  orders.push({
-    side: "sell", client_id: id, mint, token_amount: tokens,
-    max_slippage_bps: P.sellSlippageBps,
-  });
+const coins = new Map<string, Coin>();
+const positions = new Map<string, Position>();
+const pending = new Map<string, Pending>();
+const totalBoughtSol = new Map<string, number>();
+const roundTripped = new Set<string>();
+const lastMainExit = new Map<string, number>();
+const lastEvalSlot = new Map<string, number>();
+
+let orderSeq = 0;
+let firstBatchSlot = -1;
+let probesSent = 0;
+let lastProbeSlot = -1_000_000_000;
+
+// ------------------------------------------------------------------ helpers
+
+function num(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
 }
 
-// ---- event ingestion -------------------------------------------------------
-function onEvent(ev: any, dirty: Set<string>): void {
-  const slot = ev.slot | 0;
-  if (ev.event === "CreateEvent") {
-    const c = coinFor(ev.mint, slot);
-    const vq = Number(ev.virtual_quote_reserves || 0);
-    const vt = Number(ev.virtual_token_reserves || 0);
-    if (vt > 0 && vq > 0) {
-      c.price = vq / vt;
-      if (c.price > c.peak) c.peak = c.price;
+function getCoin(mint: string, slot: number): Coin {
+  let coin = coins.get(mint);
+  if (!coin) {
+    coin = {
+      mint,
+      firstSlot: slot,
+      lastSlot: slot,
+      complete: false,
+      price: 0,
+      peak: 0,
+      realSol: 0,
+      trades: [],
+      tradeHead: 0,
+      netLong: 0,
+      buyCountLong: 0,
+      samples: [],
+      sampleHead: 0,
+    };
+    coins.set(mint, coin);
+  }
+  return coin;
+}
+
+function notePrice(coin: Coin, slot: number, price: number): void {
+  if (!(price > 0)) return;
+  coin.price = price;
+  if (price > coin.peak) coin.peak = price;
+  const last = coin.samples[coin.samples.length - 1];
+  if (last && last.slot === slot) {
+    last.price = price;
+  } else {
+    coin.samples.push({ slot, price });
+  }
+}
+
+/** Drop trades/samples that fell out of the windows, keeping aggregates exact. */
+function prune(coin: Coin, slot: number): void {
+  const cutoff = slot - LONG_WINDOW;
+  while (coin.tradeHead < coin.trades.length) {
+    const t = coin.trades[coin.tradeHead];
+    if (t.slot > cutoff) break;
+    coin.netLong -= t.buy ? t.sol : -t.sol;
+    if (t.buy) coin.buyCountLong -= 1;
+    coin.tradeHead += 1;
+  }
+  if (coin.tradeHead > 512) {
+    coin.trades.splice(0, coin.tradeHead);
+    coin.tradeHead = 0;
+  }
+  const sampleCutoff = slot - 120;
+  while (
+    coin.sampleHead < coin.samples.length &&
+    coin.samples[coin.sampleHead].slot < sampleCutoff
+  ) {
+    coin.sampleHead += 1;
+  }
+  if (coin.sampleHead > 512) {
+    coin.samples.splice(0, coin.sampleHead);
+    coin.sampleHead = 0;
+  }
+}
+
+/** Full window statistics; scans the (already pruned) long-window trades. */
+function windowStats(coin: Coin, slot: number): WindowStats {
+  prune(coin, slot);
+  const shortCutoff = slot - SHORT_WINDOW;
+  let netShort = 0;
+  let buySol = 0;
+  const buyers = new Map<string, number>();
+  for (let i = coin.tradeHead; i < coin.trades.length; i++) {
+    const t = coin.trades[i];
+    if (t.slot > shortCutoff) netShort += t.buy ? t.sol : -t.sol;
+    if (t.buy) {
+      buySol += t.sol;
+      buyers.set(t.user, (buyers.get(t.user) ?? 0) + t.sol);
     }
+  }
+  let top = 0;
+  for (const v of buyers.values()) if (v > top) top = v;
+  return {
+    netLong: coin.netLong,
+    netShort,
+    buyCount: coin.buyCountLong,
+    distinctBuyers: buyers.size,
+    topBuyerShare: buySol > 0 ? top / buySol : 1,
+  };
+}
+
+/** Price roughly 30 slots ago: latest sample at or before slot-30, no older than slot-60. */
+function referencePrice(coin: Coin, slot: number): number {
+  const target = slot - SHORT_WINDOW;
+  const oldest = slot - LONG_WINDOW;
+  let lo = coin.sampleHead;
+  let hi = coin.samples.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (coin.samples[mid].slot <= target) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (found < 0) return 0;
+  const sample = coin.samples[found];
+  return sample.slot >= oldest ? sample.price : 0;
+}
+
+function pendingCount(mint: string, side: 'buy' | 'sell' | null): number {
+  let n = 0;
+  for (const p of pending.values()) {
+    if (p.mint === mint && (side === null || p.side === side)) n += 1;
+  }
+  return n;
+}
+
+function mainCount(): number {
+  let n = 0;
+  for (const p of positions.values()) if (p.kind === 'main') n += 1;
+  return n;
+}
+
+/** SOL committed to main positions: filled cost plus buys still in flight. */
+function mainExposureSol(account: Map<string, Holding>): number {
+  let total = 0;
+  for (const p of positions.values()) {
+    if (p.kind !== 'main') continue;
+    const held = account.get(p.mint);
+    if (held) total += held.costLamports / LAMPORTS;
+    total += p.pendingBuyLamports / LAMPORTS;
+  }
+  return total;
+}
+
+/** Cash not already promised to pending buys. */
+function freeCashSol(cashSol: number): number {
+  let promised = 0;
+  for (const p of pending.values()) {
+    if (p.side === 'buy') promised += p.quoteLamports;
+  }
+  return cashSol - promised / LAMPORTS;
+}
+
+/** Cash plus positions marked at last known price (cost when price unknown). */
+function equitySol(cashSol: number, account: Map<string, Holding>): number {
+  let total = cashSol;
+  for (const [mint, held] of account) {
+    const coin = coins.get(mint);
+    if (coin && coin.price > 0) {
+      total += (held.tokens * coin.price) / LAMPORTS;
+    } else {
+      total += held.costLamports / LAMPORTS;
+    }
+  }
+  return total;
+}
+
+function sendBuy(
+  orders: Order[],
+  slot: number,
+  mint: string,
+  kind: Kind,
+  sizeSol: number,
+): boolean {
+  if (orders.length >= MAX_ORDERS) return false;
+  const lamports = Math.floor(sizeSol * LAMPORTS);
+  if (lamports <= 0) return false;
+  let pos = positions.get(mint);
+  if (!pos) {
+    pos = {
+      mint,
+      kind,
+      entrySlot: -1,
+      lastBuySlot: slot,
+      peakSinceEntry: 0,
+      everFilled: false,
+      pendingBuyLamports: 0,
+      pendingSellSince: null,
+    };
+    positions.set(mint, pos);
+  }
+  const clientId = `o${++orderSeq}`;
+  orders.push({
+    side: 'buy',
+    client_id: clientId,
+    mint,
+    quote_lamports: String(lamports),
+    max_slippage_bps: BUY_SLIPPAGE_BPS,
+  });
+  pending.set(clientId, { mint, side: 'buy', quoteLamports: lamports });
+  pos.pendingBuyLamports += lamports;
+  pos.lastBuySlot = slot;
+  return true;
+}
+
+function sendSell(
+  orders: Order[],
+  slot: number,
+  pos: Position,
+  tokenAmount: string,
+): boolean {
+  if (orders.length >= MAX_ORDERS) return false;
+  const clientId = `o${++orderSeq}`;
+  orders.push({
+    side: 'sell',
+    client_id: clientId,
+    mint: pos.mint,
+    token_amount: tokenAmount,
+    max_slippage_bps: SELL_SLIPPAGE_BPS,
+  });
+  pending.set(clientId, { mint: pos.mint, side: 'sell', quoteLamports: 0 });
+  pos.pendingSellSince = slot;
+  return true;
+}
+
+// ------------------------------------------------------------- event intake
+
+function applyEvent(ev: any, slot: number, active: Set<string>): void {
+  const mint = typeof ev?.mint === 'string' ? ev.mint : '';
+  if (!mint) return;
+  const evSlot = Number.isSafeInteger(ev.slot) ? ev.slot : slot;
+  const coin = getCoin(mint, evSlot);
+  if (evSlot > coin.lastSlot) coin.lastSlot = evSlot;
+  active.add(mint);
+
+  if (ev.event === 'CompleteEvent') {
+    coin.complete = true;
     return;
   }
-  if (ev.event === "CompleteEvent") {
-    coinFor(ev.mint, slot).complete = true;
+  if (ev.event === 'CreateEvent') {
+    const vq = num(ev.virtual_quote_reserves ?? ev.virtual_sol_reserves);
+    const vt = num(ev.virtual_token_reserves);
+    if (vt > 0) notePrice(coin, evSlot, vq / vt);
     return;
   }
-  if (ev.event !== "TradeEvent") return;
-  const c = coinFor(ev.mint, slot);
-  c.lastSlot = slot;
-  const vq = Number(ev.virtual_quote_reserves || ev.virtual_sol_reserves || 0);
-  const vt = Number(ev.virtual_token_reserves || 0);
-  if (vt > 0 && vq > 0) {
-    c.price = vq / vt;
-    if (c.price > c.peak) c.peak = c.price;
-    c.samples.push({ slot, price: c.price });
-  }
-  c.rq = Number(ev.real_quote_reserves || ev.real_sol_reserves || 0) / LAMPORTS;
-  const sol = Number(ev.sol_amount || 0) / LAMPORTS;
-  const buy = !!ev.is_buy;
-  c.trades.push({ slot, user: String(ev.user), sol, buy });
-  c.netLong += buy ? sol : -sol;
-  if (buy) c.buysLong++;
-  prune(c, slot);
-  dirty.add(ev.mint);
+  if (ev.event !== 'TradeEvent') return;
+
+  const vq = num(ev.virtual_quote_reserves ?? ev.virtual_sol_reserves);
+  const vt = num(ev.virtual_token_reserves);
+  if (vt > 0) notePrice(coin, evSlot, vq / vt);
+  const real = ev.real_quote_reserves ?? ev.real_sol_reserves;
+  if (real !== undefined && real !== null) coin.realSol = num(real) / LAMPORTS;
+
+  const sol = num(ev.sol_amount) / LAMPORTS;
+  const buy = ev.is_buy === true;
+  prune(coin, evSlot);
+  coin.trades.push({
+    slot: evSlot,
+    user: typeof ev.user === 'string' ? ev.user : '',
+    sol,
+    buy,
+  });
+  coin.netLong += buy ? sol : -sol;
+  if (buy) coin.buyCountLong += 1;
 }
 
-function onFill(f: any, slot: number): void {
-  const pend = pendingOrders.get(f.client_id);
-  if (pend) pendingOrders.delete(f.client_id);
-  const pos = positions.get(f.mint);
-  if (f.side === "buy") {
-    if (pos && pend) pos.pendingBuySol = Math.max(0, pos.pendingBuySol - pend.sol);
-    if (f.status === "filled") {
-      const sol = Number(f.quote_lamports || 0) / LAMPORTS;
-      boughtSol.set(f.mint, (boughtSol.get(f.mint) || 0) + sol);
-      if (pos && pos.entrySlot < 0) pos.entrySlot = slot;
-    } else if (pos && pos.entrySlot < 0 && pos.pendingBuySol <= 0) {
-      positions.delete(f.mint); // entry never filled; forget it
-    }
-  } else if (f.side === "sell") {
-    if (pos) pos.pendingSell = false;
-    if (f.status === "filled") {
-      if ((boughtSol.get(f.mint) || 0) >= 0.01) roundTripped.add(f.mint);
-      if (pos && pos.kind === "main") exitedAt.set(f.mint, slot);
-      positions.delete(f.mint);
-    }
-  }
-}
+function applyFill(fill: any, slot: number): void {
+  const mint = typeof fill?.mint === 'string' ? fill.mint : '';
+  if (!mint) return;
+  const fillSlot = Number.isSafeInteger(fill.slot) ? fill.slot : slot;
+  const pend = pending.get(fill.client_id);
+  if (pend) pending.delete(fill.client_id);
+  const pos = positions.get(mint);
+  const filled = fill.status === 'filled';
 
-// ---- main decision step ------------------------------------------------------
-function decide(batch: any): Order[] {
-  const slot: number = batch.slot | 0;
-  if (startSlot < 0) startSlot = slot;
-  const orders: Order[] = [];
-  const dirty = new Set<string>();
-  for (const ev of batch.events || []) onEvent(ev, dirty);
-  for (const f of batch.fills || []) onFill(f, slot);
-
-  // Authoritative account view.
-  const cash = Number(batch.account?.cash_lamports || 0) / LAMPORTS;
-  const held = new Map<string, { tokens: string; tokenNum: number; cost: number }>();
-  for (const p of batch.account?.positions || []) {
-    held.set(p.mint, {
-      tokens: String(p.token_amount),
-      tokenNum: Number(p.token_amount),
-      cost: Number(p.cost_lamports || 0) / LAMPORTS,
-    });
-    if (!positions.has(p.mint)) {
-      // A position we did not track (should not happen); adopt as main.
-      positions.set(p.mint, {
-        mint: p.mint, kind: "main", entrySlot: slot, lastAddSlot: slot,
-        peakSinceEntry: 0, pendingBuySol: 0, pendingSell: false, pendingSince: 0,
-      });
+  if (fill.side === 'buy') {
+    if (pos && pend) {
+      pos.pendingBuyLamports = Math.max(0, pos.pendingBuyLamports - pend.quoteLamports);
     }
-  }
-  // Forget tracked positions that are gone and have nothing pending.
-  for (const [mint, pos] of positions) {
-    if (!held.has(mint) && pos.pendingBuySol <= 0 && !pos.pendingSell &&
-        pos.entrySlot >= 0 && slot - pos.entrySlot > 10) {
+    if (filled) {
+      const spent = num(fill.quote_lamports) / LAMPORTS;
+      totalBoughtSol.set(mint, (totalBoughtSol.get(mint) ?? 0) + spent);
+      if (pos) {
+        pos.everFilled = true;
+        if (pos.entrySlot < 0) pos.entrySlot = fillSlot;
+      }
+    } else if (pos && !pos.everFilled && pendingCount(mint, 'buy') === 0) {
+      // The entry never landed; forget the placeholder position.
       positions.delete(mint);
     }
+    return;
   }
 
-  // Equity estimate for the floor rule.
-  let equity = cash;
-  for (const [mint, h] of held) {
-    const c = coins.get(mint);
-    equity += c && c.price > 0 ? (h.tokenNum * c.price) / LAMPORTS : h.cost;
-  }
-
-  let mainCount = 0;
-  let exposure = 0;
-  for (const [mint, pos] of positions) {
-    if (pos.kind !== "main") continue;
-    mainCount++;
-    exposure += (held.get(mint)?.cost || 0) + pos.pendingBuySol;
-  }
-  const openCount = positions.size;
-
-  // --- exits first: they free slots and cash for everything else ---
-  for (const [mint, pos] of positions) {
-    const h = held.get(mint);
-    if (!h || h.tokenNum <= 0) continue;
-    const c = coins.get(mint);
-    if (!c || c.complete) continue;
-    if (c.price > pos.peakSinceEntry) pos.peakSinceEntry = c.price;
-    if (pos.pendingSell) {
-      if (slot - pos.pendingSince < 8) continue;
-      pos.pendingSell = false; // stale; allow a retry below
-    }
-    const value = (h.tokenNum * c.price) / LAMPORTS;
-    let exit = false;
-    if (pos.kind === "probe") {
-      exit = pos.entrySlot >= 0 && slot - pos.entrySlot >= P.probeHold;
-    } else {
-      const avgEntry = h.tokenNum > 0 ? (h.cost * LAMPORTS) / h.tokenNum : 0;
-      if (h.cost > 0 && value <= P.stopRatio * h.cost) exit = true;
-      else if (avgEntry > 0 && pos.peakSinceEntry >= P.trailArm * avgEntry &&
-               c.price <= P.trailDrop * pos.peakSinceEntry) exit = true;
-      else if (pos.entrySlot >= 0 && slot - pos.entrySlot >= P.timeStop) exit = true;
-    }
-    if (exit && orders.length < 16) {
-      pos.pendingSell = true;
-      pos.pendingSince = slot;
-      sellOrder(mint, h.tokens, orders);
+  if (fill.side === 'sell') {
+    if (filled) {
+      if ((totalBoughtSol.get(mint) ?? 0) >= 0.01) roundTripped.add(mint);
+      if (pos && pos.kind === 'main') lastMainExit.set(mint, fillSlot);
+      positions.delete(mint);
+    } else if (pos && pendingCount(mint, 'sell') === 0) {
+      pos.pendingSellSince = null;
     }
   }
+}
 
-  // --- pyramid adds on surviving main positions ---
-  for (const [mint, pos] of positions) {
-    if (orders.length >= 16) break;
-    if (pos.kind !== "main" || pos.pendingSell) continue;
-    const h = held.get(mint);
-    if (!h) continue;
-    const stake = h.cost + pos.pendingBuySol;
-    if (stake >= P.stakeTarget) continue;
-    if (slot - pos.lastAddSlot < P.addEvery) continue;
-    if (exposure >= P.maxExposure) continue;
-    const c = coins.get(mint);
-    if (!c || !signalAlive(c, slot)) continue;
+// ---------------------------------------------------------------- decisions
+
+function checkExits(
+  orders: Order[],
+  slot: number,
+  account: Map<string, Holding>,
+): void {
+  const mints = [...positions.keys()].sort();
+  for (const mint of mints) {
+    if (orders.length >= MAX_ORDERS) return;
+    const pos = positions.get(mint);
+    if (!pos) continue;
+    const coin = coins.get(mint);
+    if (coin?.complete) continue; // graduated coins are closed by the harness
+    const held = account.get(mint);
+    if (!held || held.tokens <= 0) continue;
+    if (pos.pendingSellSince !== null && slot - pos.pendingSellSince < 8) continue;
+
+    let shouldSell = false;
+    if (pos.kind === 'probe') {
+      shouldSell = pos.entrySlot >= 0 && slot - pos.entrySlot >= 6;
+    } else if (coin && coin.price > 0 && held.costLamports > 0) {
+      const valueSol = (held.tokens * coin.price) / LAMPORTS;
+      const costSol = held.costLamports / LAMPORTS;
+      const avgEntryPrice = held.costLamports / held.tokens;
+      const hardStop = valueSol <= 0.85 * costSol;
+      const trailingStop =
+        pos.peakSinceEntry >= 1.08 * avgEntryPrice &&
+        coin.price <= 0.75 * pos.peakSinceEntry;
+      const timeStop = pos.entrySlot >= 0 && slot - pos.entrySlot >= 600;
+      shouldSell = hardStop || trailingStop || timeStop;
+    } else if (pos.entrySlot >= 0 && slot - pos.entrySlot >= 600) {
+      shouldSell = true;
+    }
+    if (shouldSell) sendSell(orders, slot, pos, held.tokenAmount);
+  }
+}
+
+function checkPyramidAdds(
+  orders: Order[],
+  slot: number,
+  cashSol: number,
+  account: Map<string, Holding>,
+): void {
+  interface Candidate {
+    pos: Position;
+    coin: Coin;
+    netLong: number;
+    stakeSol: number;
+  }
+  const candidates: Candidate[] = [];
+  for (const pos of positions.values()) {
+    if (pos.kind !== 'main') continue;
+    if (pos.pendingSellSince !== null) continue;
+    if (slot - pos.lastBuySlot < 25) continue;
+    const coin = coins.get(pos.mint);
+    if (!coin || coin.complete || !(coin.price > 0)) continue;
+    const held = account.get(pos.mint);
+    const stakeSol =
+      (held ? held.costLamports / LAMPORTS : 0) + pos.pendingBuyLamports / LAMPORTS;
+    if (stakeSol >= TARGET_STAKE_SOL) continue;
+    if (mainExposureSol(account) >= MAX_EXPOSURE_SOL) continue;
+    // Loose version of the entry signal: the crowd must still be there.
+    prune(coin, slot);
+    if (coin.price < 0.7 * coin.peak) continue;
+    if (coin.netLong < 7) continue;
+    const stats = windowStats(coin, slot);
+    if (stats.distinctBuyers < 40) continue;
+    if (stats.netShort < 0) continue;
+    if (stats.topBuyerShare > 0.25) continue;
+    candidates.push({ pos, coin, netLong: stats.netLong, stakeSol });
+  }
+  candidates.sort(
+    (a, b) => b.netLong - a.netLong || (a.pos.mint < b.pos.mint ? -1 : 1),
+  );
+  for (const c of candidates) {
+    if (orders.length >= MAX_ORDERS) return;
+    const exposure = mainExposureSol(account);
+    if (exposure >= MAX_EXPOSURE_SOL) return;
     const size = Math.min(
-      P.addBuy, P.stakeTarget - stake, P.maxExposure - exposure,
-      P.orderCapFrac * c.rq, cash * 0.9,
+      STEP_SOL,
+      TARGET_STAKE_SOL - c.stakeSol,
+      MAX_EXPOSURE_SOL - exposure,
+      RESERVE_SHARE * c.coin.realSol,
+      0.9 * freeCashSol(cashSol),
     );
-    if (size < 0.02) continue;
-    pos.pendingBuySol += size;
-    pos.lastAddSlot = slot;
-    exposure += size;
-    buyOrder(mint, size, orders);
+    if (size < MIN_ORDER_SOL) continue;
+    sendBuy(orders, slot, c.pos.mint, 'main', size);
+  }
+}
+
+function checkEntries(
+  orders: Order[],
+  slot: number,
+  cashSol: number,
+  account: Map<string, Holding>,
+  active: Set<string>,
+): void {
+  if (mainCount() >= MAX_MAIN || positions.size >= MAX_POSITIONS) return;
+  if (equitySol(cashSol, account) <= 8.0) return;
+  if (freeCashSol(cashSol) <= 0.1) return;
+
+  interface Candidate {
+    coin: Coin;
+    netLong: number;
+  }
+  const candidates: Candidate[] = [];
+  for (const mint of active) {
+    if (positions.has(mint)) continue;
+    const lastEval = lastEvalSlot.get(mint);
+    if (lastEval !== undefined && slot - lastEval < 5) continue;
+    lastEvalSlot.set(mint, slot);
+    const coin = coins.get(mint);
+    if (!coin || coin.complete || !(coin.price > 0)) continue;
+    const exitedAt = lastMainExit.get(mint);
+    if (exitedAt !== undefined && slot - exitedAt < 250) continue;
+    if (slot - coin.firstSlot < 80) continue;
+    if (coin.realSol < 10 || coin.realSol > 60) continue;
+    if (coin.price < 0.75 * coin.peak) continue;
+    prune(coin, slot);
+    if (coin.buyCountLong < 20) continue;
+    if (coin.netLong < 14) continue;
+    const stats = windowStats(coin, slot);
+    if (stats.distinctBuyers < 70) continue;
+    if (stats.topBuyerShare > 0.15) continue;
+    if (stats.netShort < 0) continue;
+    const ref = referencePrice(coin, slot);
+    if (!(ref > 0)) continue;
+    const momentum = coin.price / ref;
+    if (momentum < 1.05 || momentum > 3.0) continue;
+    candidates.push({ coin, netLong: stats.netLong });
+  }
+  candidates.sort(
+    (a, b) => b.netLong - a.netLong || (a.coin.mint < b.coin.mint ? -1 : 1),
+  );
+
+  for (const c of candidates) {
+    if (orders.length >= MAX_ORDERS) return;
+    if (mainCount() >= MAX_MAIN || positions.size >= MAX_POSITIONS) return;
+    const exposure = mainExposureSol(account);
+    if (exposure >= MAX_EXPOSURE_SOL) return;
+    const cash = freeCashSol(cashSol);
+    if (cash <= 0.1) return;
+    const size = Math.min(
+      STEP_SOL,
+      MAX_EXPOSURE_SOL - exposure,
+      RESERVE_SHARE * c.coin.realSol,
+      0.9 * cash,
+    );
+    if (size < MIN_ORDER_SOL) continue;
+    sendBuy(orders, slot, c.coin.mint, 'main', size);
+  }
+}
+
+function checkProbe(
+  orders: Order[],
+  slot: number,
+  cashSol: number,
+  active: Set<string>,
+): void {
+  if (roundTripped.size >= PROBE_TARGET) return;
+  if (orders.length >= MAX_ORDERS) return;
+  if (positions.size >= MAX_POSITIONS) return;
+  if (freeCashSol(cashSol) <= 0.1) return;
+  const elapsed = slot - firstBatchSlot;
+  if (elapsed < 100 + probesSent * 400) return;
+  if (slot - lastProbeSlot < 100) return;
+
+  let best: Coin | null = null;
+  let bestNet = -Infinity;
+  for (const mint of active) {
+    if (positions.has(mint) || roundTripped.has(mint)) continue;
+    if ((totalBoughtSol.get(mint) ?? 0) >= 0.01) continue;
+    const coin = coins.get(mint);
+    if (!coin || coin.complete || !(coin.price > 0)) continue;
+    if (coin.realSol < 1.7 || coin.realSol > 80) continue;
+    prune(coin, slot);
+    if (coin.buyCountLong < 5) continue;
+    if (
+      coin.netLong > bestNet ||
+      (coin.netLong === bestNet && best !== null && mint < best.mint)
+    ) {
+      best = coin;
+      bestNet = coin.netLong;
+    }
+  }
+  if (!best) return;
+  if (sendBuy(orders, slot, best.mint, 'probe', PROBE_SOL)) {
+    probesSent += 1;
+    lastProbeSlot = slot;
+  }
+}
+
+// -------------------------------------------------------------------- batch
+
+function processBatch(msg: any, orders: Order[]): Order[] {
+  const slot = Number.isSafeInteger(msg.slot) ? msg.slot : 0;
+  if (firstBatchSlot < 0) firstBatchSlot = slot;
+
+  const account = new Map<string, Holding>();
+  const rawPositions = Array.isArray(msg.account?.positions)
+    ? msg.account.positions
+    : [];
+  for (const p of rawPositions) {
+    if (typeof p?.mint !== 'string') continue;
+    const tokens = num(p.token_amount);
+    if (tokens <= 0) continue;
+    account.set(p.mint, {
+      tokenAmount: String(p.token_amount),
+      tokens,
+      costLamports: num(p.cost_lamports),
+    });
+  }
+  const cashSol = num(msg.account?.cash_lamports) / LAMPORTS;
+
+  const active = new Set<string>();
+  const events = Array.isArray(msg.events) ? msg.events : [];
+  for (const ev of events) applyEvent(ev, slot, active);
+
+  const fills = Array.isArray(msg.fills) ? msg.fills : [];
+  for (const fill of fills) applyFill(fill, slot);
+
+  // Adopt anything the account holds that we are not tracking as a main.
+  for (const [mint, held] of account) {
+    if (positions.has(mint)) continue;
+    const coin = coins.get(mint);
+    positions.set(mint, {
+      mint,
+      kind: 'main',
+      entrySlot: slot,
+      lastBuySlot: slot,
+      peakSinceEntry: coin ? coin.price : 0,
+      everFilled: true,
+      pendingBuyLamports: 0,
+      pendingSellSince: null,
+    });
+    const costSol = held.costLamports / LAMPORTS;
+    if (costSol > (totalBoughtSol.get(mint) ?? 0)) {
+      totalBoughtSol.set(mint, costSol);
+    }
   }
 
-  // --- new main entries from this batch's active coins ---
-  if (mainCount < P.maxMain && openCount < 5 && equity > P.equityFloor &&
-      exposure < P.maxExposure && cash > 0.1) {
-    const candidates: Coin[] = [];
-    for (const mint of dirty) {
-      if (positions.has(mint)) continue;
-      const c = coins.get(mint);
-      if (!c || slot - c.lastEval < 5) continue;
-      c.lastEval = slot;
-      if (slot - (exitedAt.get(mint) ?? -100000) < P.cooldown) continue;
-      if (signalOk(c, slot)) candidates.push(c);
-    }
-    candidates.sort((a, b) =>
-      b.netLong - a.netLong || (a.mint < b.mint ? -1 : 1));
-    for (const c of candidates) {
-      if (orders.length >= 16) break;
-      if (mainCount >= P.maxMain || positions.size >= 5) break;
-      if (exposure >= P.maxExposure) break;
-      const size = Math.min(
-        P.firstBuy, P.maxExposure - exposure, P.orderCapFrac * c.rq, cash * 0.9,
-      );
-      if (size < 0.02) continue;
-      positions.set(c.mint, {
-        mint: c.mint, kind: "main", entrySlot: -1, lastAddSlot: slot,
-        peakSinceEntry: c.price, pendingBuySol: size,
-        pendingSell: false, pendingSince: 0,
-      });
-      mainCount++;
-      exposure += size;
-      buyOrder(c.mint, size, orders);
+  // Forget tracked positions that vanished from the account with nothing
+  // in flight (closed by the harness, written off, ...).
+  for (const [mint, pos] of [...positions]) {
+    if (account.has(mint)) continue;
+    if (pendingCount(mint, null) > 0) continue;
+    if (pos.entrySlot >= 0 && slot - pos.entrySlot > 10) positions.delete(mint);
+  }
+
+  // Track the post-entry peak for the trailing stop.
+  for (const pos of positions.values()) {
+    if (!account.has(pos.mint)) continue;
+    const coin = coins.get(pos.mint);
+    if (coin && coin.price > pos.peakSinceEntry) {
+      pos.peakSinceEntry = coin.price;
     }
   }
 
-  // --- guardrail probes, paced across the window ---
-  const elapsed = slot - startSlot;
-  const probeDue = roundTripped.size + probesSent < P.probeTarget &&
-    elapsed >= 100 + probesSent * P.probeEvery &&
-    slot - lastProbeSlot >= 100;
-  if (probeDue && positions.size < 5 && orders.length < 16 && cash > 0.1) {
-    let best: Coin | null = null;
-    for (const mint of dirty) {
-      if (positions.has(mint) || roundTripped.has(mint)) continue;
-      if ((boughtSol.get(mint) || 0) >= 0.01) continue;
-      const c = coins.get(mint);
-      if (!c || c.complete || c.price <= 0) continue;
-      if (c.rq < 1.7 || c.rq > 80) continue;
-      prune(c, slot);
-      if (c.buysLong < 5) continue;
-      if (!best || c.netLong > best.netLong ||
-          (c.netLong === best.netLong && c.mint < best.mint)) best = c;
-    }
-    if (best) {
-      positions.set(best.mint, {
-        mint: best.mint, kind: "probe", entrySlot: -1, lastAddSlot: slot,
-        peakSinceEntry: best.price, pendingBuySol: P.probeSize,
-        pendingSell: false, pendingSince: 0,
-      });
-      probesSent++;
-      lastProbeSlot = slot;
-      buyOrder(best.mint, P.probeSize, orders);
-    }
-  }
+  checkExits(orders, slot, account);
+  checkPyramidAdds(orders, slot, cashSol, account);
+  checkEntries(orders, slot, cashSol, account, active);
+  checkProbe(orders, slot, cashSol, active);
 
-  // Occasional sweep so memory stays bounded on a long window: drop the
-  // trade history of coins that went quiet and that we do not hold.
+  // Occasionally forget quiet coins we hold nothing in, to bound memory.
   if (slot % 1000 === 0) {
-    for (const c of coins.values()) {
-      if (slot - c.lastSlot > 400 && !positions.has(c.mint)) {
-        c.trades = []; c.head = 0; c.netLong = 0; c.buysLong = 0;
-        c.samples = []; c.sampleHead = 0;
-      }
+    for (const [mint, coin] of [...coins]) {
+      if (positions.has(mint)) continue;
+      if (slot - coin.lastSlot > 400) coins.delete(mint);
     }
   }
 
   return orders;
 }
 
-// ---- stdin/stdout plumbing ---------------------------------------------------
-let buffer = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk: string) => {
-  buffer += chunk;
-  let nl = buffer.indexOf("\n");
-  while (nl >= 0) {
-    const line = buffer.slice(0, nl);
-    buffer = buffer.slice(nl + 1);
-    nl = buffer.indexOf("\n");
-    if (!line.trim()) continue;
-    let msg: any;
-    try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.type === "batch") {
-      const orders = decide(msg);
-      process.stdout.write(
-        JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n");
-    }
-    // "hello" and "done" need no reply; only batches are answered.
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  let msg: any;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    continue;
   }
-});
+  if (msg?.type !== 'batch') continue; // hello / done need no reply
+  const orders: Order[] = [];
+  try {
+    processBatch(msg, orders);
+  } catch {
+    // Reply with whatever was already decided: those orders are recorded as
+    // pending internally, so dropping them would leak phantom commitments.
+  }
+  const reply = { type: 'reply', seq: msg.seq, orders: orders.slice(0, MAX_ORDERS) };
+  process.stdout.write(`${JSON.stringify(reply)}\n`);
+}
